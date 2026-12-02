@@ -19,7 +19,7 @@ SHELL := /usr/bin/env bash
 	observability observability-off observability-on observability-status \
 	namespace computeclass workerpool gateway actor-template actors deploy up \
 	test build verify verify-with-idle prove test-preemption test-preemption-zone-failover \
-	switch-arch arch-status test-arch-migration \
+	switch-arch arch-status test-arch-migration demo-arch-failover \
 	watch watch-transitions status check-update \
 	teardown delete-gcp delete-cluster destroy clean
 
@@ -112,6 +112,9 @@ arch-status: ## Show ComputeClass cascade, WorkerPool arch affinity, & snapshot 
 
 test-arch-migration: ## Run automated x86 <-> Axion (arm64) round-trip migration & tick consistency proof
 	@./hack/test-arch-migration.sh $(if $(filter true 1,$(SKIP_GOLDEN)),--skip-golden)
+
+demo-arch-failover: ## Interactive real-time x86 <-> Axion live failover demo (auto-records asciinema cast)
+	@./hack/demo-live-arch-failover.sh $(if $(filter true 1,$(PREEMPT)),--preempt) $(if $(filter false 0,$(RECORD)),--no-record)
 
 watch: ## Watch Actors, WorkerPool, Nodes, & gateway status live
 	@./hack/watch-actors.sh

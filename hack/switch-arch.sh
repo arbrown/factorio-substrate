@@ -27,6 +27,23 @@ ensure_kubectl_ate
 resolve_worlds
 
 GW_PROXY="/api/v1/namespaces/${NAMESPACE}/services/factorio-gateway-http:status-http/proxy"
+WAKE_HOLD_ACTIVE=false
+
+set_wake_hold_all() {
+  local reason="${1:-switch-arch}"
+  if kubectl create --raw "${GW_PROXY}/hold?actor=all&enabled=true&ttl=10m&reason=${reason}" -f - <<< '{}' >/dev/null 2>&1; then
+    WAKE_HOLD_ACTIVE=true
+  fi
+}
+
+release_wake_hold_all() {
+  if [[ "${WAKE_HOLD_ACTIVE}" == "true" ]]; then
+    kubectl create --raw "${GW_PROXY}/hold?actor=all&enabled=false" -f - <<< '{}' >/dev/null 2>&1 || true
+    WAKE_HOLD_ACTIVE=false
+  fi
+}
+
+trap release_wake_hold_all EXIT
 
 usage() {
   cat <<'EOF'
@@ -197,7 +214,12 @@ wait_actor_suspended_durable() {
 wait_worker_on_arch() {
   local want_arch="${1}" timeout="${2:-300}"
   local deadline=$((SECONDS + timeout))
+  local last_keepalive="${SECONDS}"
   while (( SECONDS < deadline )); do
+    if (( SECONDS - last_keepalive >= 45 )); then
+      kubectl create --raw "${GW_PROXY}/scale?replicas=${MAX_ACTIVE_WORLDS}" -f - <<< '{}' >/dev/null 2>&1 || true
+      last_keepalive="${SECONDS}"
+    fi
     local pods_json pod node node_arch
     pods_json="$(kubectl get pods -n "${NAMESPACE}" -l ate.dev/worker-pool=factorio -o json 2>/dev/null || echo '{"items":[]}')"
     while IFS=$'\t' read -r pod node; do
@@ -249,9 +271,10 @@ done < <(run_kubectl_ate get actors -a "${ATESPACE}" -o json 2>/dev/null | jq -r
 
 if (( ${#PREV_RUNNING[@]} > 0 )); then
   step "Saving and suspending ${#PREV_RUNNING[@]} active world(s) to GCS before switching to ${TARGET_ARCH}"
+  set_wake_hold_all "switch-arch-${TARGET_ARCH}"
   for ref in "${PREV_RUNNING[@]}"; do
-    echo "    -> /prepare-suspend + SuspendActor for ${ref}"
-    kubectl create --raw "${GW_PROXY}/suspend?actor=${ref}" -f - <<< '{}' >/dev/null 2>&1 \
+    echo "    -> /prepare-suspend + SuspendActor (with wake hold) for ${ref}"
+    kubectl create --raw "${GW_PROXY}/suspend?actor=${ref}&hold=true&ttl=10m&reason=switch-arch-${TARGET_ARCH}" -f - <<< '{}' >/dev/null 2>&1 \
       || run_kubectl_ate suspend actor "${ref#${ATESPACE}/}" -a "${ATESPACE}" >/dev/null 2>&1 || true
     wait_actor_suspended_durable "${ref}" 120
     ok "${ref} suspended with durable GCS snapshot COMPLETED"
@@ -262,6 +285,9 @@ fi
 # 2. Patch WorkerPool/factorio nodeAffinity and arm64 toleration cleanly.
 CUR_REPLICAS="$(kubectl get workerpool factorio -n "${NAMESPACE}" -o jsonpath='{.spec.replicas}' 2>/dev/null || echo 0)"
 CUR_REPLICAS="${CUR_REPLICAS:-0}"
+if (( CUR_REPLICAS > 0 )) && [[ "${WAKE_HOLD_ACTIVE}" != "true" ]]; then
+  set_wake_hold_all "switch-arch-${TARGET_ARCH}"
+fi
 NEW_REPLICAS="${CUR_REPLICAS}"
 if [[ "${WAIT_READY}" == "true" && "${NEW_REPLICAS}" -lt 1 ]]; then
   NEW_REPLICAS="${MAX_ACTIVE_WORLDS}"
@@ -304,6 +330,9 @@ print(json.dumps(patch))
 ' "${ARCH_VALUES_JSON}" "${NEW_REPLICAS}")"
 
 kubectl patch workerpool factorio -n "${NAMESPACE}" --type=merge -p "${PATCH_JSON}" >/dev/null
+if (( NEW_REPLICAS > 0 )); then
+  kubectl create --raw "${GW_PROXY}/scale?replicas=${NEW_REPLICAS}" -f - <<< '{}' >/dev/null 2>&1 || true
+fi
 
 # If a worker pod is running on a non-matching arch right now, deployment rollout replaces it automatically;
 # wait for rollout when replicas > 0.
@@ -321,6 +350,9 @@ if (( NEW_REPLICAS > 0 )) || [[ "${WAIT_READY}" == "true" ]]; then
 else
   ok "WorkerPool/factorio updated while scaled to 0 (next UDP wake will provision arch=${TARGET_ARCH})"
 fi
+
+# Release UDP wake hold now that the old-architecture worker pod has been replaced.
+release_wake_hold_all
 
 # 3. Optional Golden Snapshot rebuild on the new architecture.
 if [[ "${DO_RECREATE_TEMPLATE}" == "true" ]]; then
