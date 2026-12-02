@@ -19,6 +19,7 @@ SHELL := /usr/bin/env bash
 	observability observability-off observability-on observability-status \
 	namespace computeclass workerpool gateway actor-template actors deploy up \
 	test build verify verify-with-idle prove test-preemption test-preemption-zone-failover \
+	switch-arch arch-status test-arch-migration \
 	watch watch-transitions status check-update \
 	teardown delete-gcp delete-cluster destroy clean
 
@@ -101,6 +102,16 @@ test-preemption: ## Simulate 2-hop Spot preemption cascade [SIMULATE_ZONE_STOCKO
 
 test-preemption-zone-failover: ## Simulate 2-hop Spot preemption with zonal stockout (forces cross-zone failover)
 	@SIMULATE_ZONE_STOCKOUT=true ./hack/test-spot-cascade-preemption.sh
+
+switch-arch: ## Switch worker arch safely [ARCH=arm64|amd64|auto WAKE=world-vanilla RECREATE_TEMPLATE=true]
+	@test -n "$(ARCH)" || { echo "Usage: make switch-arch ARCH=arm64|amd64|auto [WAKE=world-vanilla] [RECREATE_TEMPLATE=true] [WAIT_READY=true]" >&2; exit 1; }
+	@./hack/switch-arch.sh "$(ARCH)" $(if $(WAKE),--wake "$(WAKE)") $(if $(filter true 1,$(RECREATE_TEMPLATE)),--recreate-template) $(if $(filter true 1,$(WAIT_READY)),--wait-ready)
+
+arch-status: ## Show ComputeClass cascade, WorkerPool arch affinity, & snapshot architectures
+	@./hack/switch-arch.sh --status
+
+test-arch-migration: ## Run automated x86 <-> Axion (arm64) round-trip migration & tick consistency proof
+	@./hack/test-arch-migration.sh $(if $(filter true 1,$(SKIP_GOLDEN)),--skip-golden)
 
 watch: ## Watch Actors, WorkerPool, Nodes, & gateway status live
 	@./hack/watch-actors.sh

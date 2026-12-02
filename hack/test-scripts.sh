@@ -54,14 +54,50 @@ load_env
 [[ "${GKE_LOGGING}" == "SYSTEM" ]]
 [[ "${GKE_MONITORING}" == "SYSTEM" ]]
 [[ "${GKE_MANAGED_PROMETHEUS}" == "false" ]]
+[[ "${KO_DEFAULTPLATFORMS}" == "linux/amd64,linux/arm64" ]]
+[[ "${PRIMARY_ARCH}" == "amd64" ]]
+[[ "${WORKER_ARCH}" == "auto" ]]
+
+# Verify default mixed-arch ComputeClass includes Axion (c4a) with hyperdisk-balanced
+render_computeclass_yaml | python3 -c '
+import sys, yaml
+d = yaml.safe_load(sys.stdin)
+prios = d["spec"]["priorities"]
+types = [p["machineType"] for p in prios]
+assert types == [
+    "n2-standard-2", "n2-standard-4",
+    "c4a-standard-2", "c4a-standard-4",
+    "n2-standard-2", "c4a-standard-2",
+], types
+for p in prios:
+    if p["machineType"].startswith("c4a-"):
+        assert p["storage"]["bootDiskType"] == "hyperdisk-balanced", p
+        assert "minCpuPlatform" not in p, p
+    else:
+        assert p["storage"]["bootDiskType"] == "pd-balanced", p
+        assert p["minCpuPlatform"] == "Intel Ice Lake", p
+'
+
+# Verify PRIMARY_ARCH=arm64 ranks Axion before x86 within Spot and On-Demand tiers
+PRIMARY_ARCH=arm64 render_computeclass_yaml | python3 -c '
+import sys, yaml
+d = yaml.safe_load(sys.stdin)
+types = [p["machineType"] for p in d["spec"]["priorities"]]
+assert types == [
+    "c4a-standard-2", "c4a-standard-4",
+    "n2-standard-2", "n2-standard-4",
+    "c4a-standard-2", "n2-standard-2",
+], types
+'
 
 # Verify CLI overrides beat .env values
-IDLE_TIMEOUT=45s WORLDS_LIST="world-a world-b" WORKER_ZONES="us-east1-b,us-east1-c" ATE_API_LOG_LEVEL=debug bash -euo pipefail <<'INNER'
+IDLE_TIMEOUT=45s WORLDS_LIST="world-a world-b" WORKER_ZONES="us-east1-b,us-east1-c" ATE_API_LOG_LEVEL=debug WORKER_ARCH=arm64 bash -euo pipefail <<'INNER'
 source hack/lib.sh
 load_env
 [[ "${IDLE_TIMEOUT}" == "45s" ]]
 [[ "${WORLDS_LIST}" == "world-a world-b" ]]
 [[ "${ATE_API_LOG_LEVEL}" == "debug" ]]
+[[ "${WORKER_ARCH}" == "arm64" ]]
 
 render_computeclass_yaml | python3 -c '
 import sys, yaml
@@ -76,6 +112,10 @@ import sys, yaml
 d = yaml.safe_load(sys.stdin)
 assert d["spec"]["replicas"] == 1
 assert d["spec"]["workerImage"].endswith("@sha256:deadbeef")
+tols = d["spec"]["template"]["tolerations"]
+assert any(t.get("key") == "kubernetes.io/arch" and t.get("value") == "arm64" for t in tols), tols
+exprs = d["spec"]["template"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
+assert exprs == [{"key": "kubernetes.io/arch", "operator": "In", "values": ["arm64"]}], exprs
 '
 
 render_gateway_yaml | python3 -c '

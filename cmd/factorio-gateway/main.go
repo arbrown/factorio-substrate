@@ -81,6 +81,7 @@ type PreemptingWorkerPod struct {
 	NodeName    string `json:"node_name"`
 	Zone        string `json:"zone"`
 	MachineType string `json:"machine_type"`
+	Arch        string `json:"arch,omitempty"`
 	Spot        string `json:"spot"`
 	Reason      string `json:"reason"`
 }
@@ -294,6 +295,7 @@ func (s *k8sWorkerPoolScaler) inspectNodePreemption(ctx context.Context, token, 
 		NodeName:    nodeName,
 		Zone:        node.Metadata.Labels["topology.kubernetes.io/zone"],
 		MachineType: node.Metadata.Labels["node.kubernetes.io/instance-type"],
+		Arch:        node.Metadata.Labels["kubernetes.io/arch"],
 		Spot:        node.Metadata.Labels["cloud.google.com/gke-spot"],
 	}
 	for _, cond := range node.Status.Conditions {

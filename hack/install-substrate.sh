@@ -66,6 +66,7 @@ ok "Worker image resolved: ${WORKER_IMAGE}"
 kubectl patch ds -n ate-system atelet \
   -p '{"spec":{"template":{"metadata":{"annotations":{"cluster-autoscaler.kubernetes.io/safe-to-evict":"true"}}}}}' \
   >/dev/null 2>&1 || true
+ensure_atelet_arm64_toleration
 
 step "Waiting for ate-system workloads"
 kubectl -n ate-system wait --for=condition=Available deploy --all --timeout=10m

@@ -2,3 +2,4 @@ defaultBaseImage: gcr.io/distroless/static-debian13:latest@sha256:f2ea2709ac8db5
 
 defaultPlatforms:
   - linux/amd64
+  - linux/arm64

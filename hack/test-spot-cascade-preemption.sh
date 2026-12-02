@@ -47,6 +47,7 @@ PF_PID=""
 PF_PORT=""
 PREEMPTED_NODES=()
 ZONE_STOCKOUT_ACTIVE=false
+ORIG_WP_NODE_AFFINITY="$(kubectl get workerpool factorio -n "${NAMESPACE}" -o json 2>/dev/null | jq -c '.spec.template.nodeAffinity // null' || echo 'null')"
 
 cleanup() {
   if [[ -n "${PF_PID}" ]]; then
@@ -56,8 +57,13 @@ cleanup() {
   if [[ "${ZONE_STOCKOUT_ACTIVE}" == "true" ]]; then
     echo "==> Restoring full multi-zone ComputeClass (${WORKER_ZONES}) and WorkerPool affinity..."
     render_computeclass_yaml | kubectl apply -f - >/dev/null 2>&1 || true
-    kubectl patch workerpool factorio -n "${NAMESPACE}" --type=json \
-      -p='[{"op":"remove","path":"/spec/template/nodeAffinity"}]' >/dev/null 2>&1 || true
+    if [[ "${ORIG_WP_NODE_AFFINITY}" != "null" && -n "${ORIG_WP_NODE_AFFINITY}" ]]; then
+      kubectl patch workerpool factorio -n "${NAMESPACE}" --type=merge \
+        -p "{\"spec\":{\"template\":{\"nodeAffinity\":${ORIG_WP_NODE_AFFINITY}}}}" >/dev/null 2>&1 || true
+    else
+      kubectl patch workerpool factorio -n "${NAMESPACE}" --type=json \
+        -p='[{"op":"remove","path":"/spec/template/nodeAffinity"}]' >/dev/null 2>&1 || true
+    fi
   fi
   for node in "${PREEMPTED_NODES[@]+"${PREEMPTED_NODES[@]}"}"; do
     [[ -z "${node}" ]] && continue
@@ -230,10 +236,25 @@ done
 [[ -n "${HOP1_EVAC_DONE_MS}" ]] || die "Hop 1 Spot Preemption Shield did not trigger within 30s"
 
 if [[ "${SIMULATE_ZONE_STOCKOUT}" == "true" ]]; then
-  # Apply WorkerPool zone anti-affinity AFTER checkpointing so the active pod is
-  # never rolled out before Spot Preemption Shield saves world-vanilla to GCS.
-  kubectl patch workerpool factorio -n "${NAMESPACE}" --type=merge \
-    -p "{\"spec\":{\"template\":{\"nodeAffinity\":{\"requiredDuringSchedulingIgnoredDuringExecution\":{\"nodeSelectorTerms\":[{\"matchExpressions\":[{\"key\":\"topology.kubernetes.io/zone\",\"operator\":\"NotIn\",\"values\":[\"${ZONE_1}\"]}]}]}}}}}"
+  # Apply WorkerPool zone anti-affinity AFTER checkpointing (preserving any
+  # existing kubernetes.io/arch matchExpression) so the active pod is never
+  # rolled out before Spot Preemption Shield saves world-vanilla to GCS.
+  ZONE_AFFINITY_PATCH="$(kubectl get workerpool factorio -n "${NAMESPACE}" -o json | python3 -c '
+import json, sys
+wp = json.load(sys.stdin)
+excl_zone = sys.argv[1]
+terms = (
+    wp.get("spec", {})
+    .get("template", {})
+    .get("nodeAffinity", {})
+    .get("requiredDuringSchedulingIgnoredDuringExecution", {})
+    .get("nodeSelectorTerms", [{"matchExpressions": []}])
+)
+exprs = [e for e in (terms[0].get("matchExpressions", []) if terms else []) if e.get("key") != "topology.kubernetes.io/zone"]
+exprs.append({"key": "topology.kubernetes.io/zone", "operator": "NotIn", "values": [excl_zone]})
+print(json.dumps({"spec": {"template": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": exprs}]}}}}}))
+' "${ZONE_1}")"
+  kubectl patch workerpool factorio -n "${NAMESPACE}" --type=merge -p "${ZONE_AFFINITY_PATCH}"
 fi
 
 step "Measuring Hop 1 UDP client reconnect time onto cold ComputeClass replacement node..."

@@ -12,18 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Multi-zone Spot-first ComputeClass cascade with On-Demand fallback for Factorio
-# worker pods (`whenUnsatisfiable: ScaleUpAnyway`). Every priority enforces
-# `minCpuPlatform: "Intel Ice Lake"` so gVisor full-memory snapshots stay
-# CPUID-compatible across zone/machine fallbacks.
+# Multi-zone, multi-architecture Spot-first ComputeClass cascade with Google
+# Axion (C4A ARM64) fallback and On-Demand safety net (`whenUnsatisfiable:
+# ScaleUpAnyway`).
+#
+# - x86 priorities (n2-standard-2/4) pin `minCpuPlatform: "Intel Ice Lake"` so
+#   same-arch gVisor full-memory snapshots stay CPUID-compatible across zones.
+# - Axion priorities (c4a-standard-2/4, Neoverse V2) require `hyperdisk-balanced`
+#   and share identical arm64 CPU features so same-arch memory snapshots stay
+#   compatible across C4A tiers and zones.
+# - On cross-architecture hops (amd64 <-> arm64), Agent Substrate detects the
+#   `architecture` mismatch and downgrades that single restore from MEMORY to
+#   cold-boot filesystem restore (ROOTFS), reloading the RCON-saved map from
+#   `/factorio/saves/` on the new architecture's native container image; the
+#   next suspend stamps the new architecture and restores fast MEMORY resumes.
+#
 # Note: `make computeclass` updates `spec.priorityDefaults.location.zones` from
-# WORKER_ZONES in `.env` when overridden.
+# WORKER_ZONES in `.env` when overridden. Set `PRIMARY_ARCH=arm64` to prefer
+# Axion ahead of x86.
 apiVersion: cloud.google.com/v1
 kind: ComputeClass
 metadata:
   name: factorio-substrate-worker
 spec:
-  description: "Multi-zone Spot-first cascade with On-Demand fallback for Factorio Agent Substrate workers"
+  description: "Multi-zone Spot-first x86 + Axion (ARM64) cascade with On-Demand fallback for Factorio Agent Substrate workers"
   whenUnsatisfiable: ScaleUpAnyway
   nodePoolAutoCreation:
     enabled: true
@@ -38,24 +50,42 @@ spec:
       - us-central1-f
       locationPolicy: ANY
   priorities:
-  # Priority 1: Spot n2-standard-2 (Intel Ice Lake) across ANY zone
+  # Priority 1: Spot n2-standard-2 (x86 Intel Ice Lake) across ANY zone
   - machineType: n2-standard-2
     minCpuPlatform: "Intel Ice Lake"
     spot: true
     storage:
       bootDiskType: pd-balanced
       bootDiskSize: 50
-  # Priority 2: Spot n2-standard-4 (Intel Ice Lake) across ANY zone
+  # Priority 2: Spot n2-standard-4 (x86 Intel Ice Lake) across ANY zone
   - machineType: n2-standard-4
     minCpuPlatform: "Intel Ice Lake"
     spot: true
     storage:
       bootDiskType: pd-balanced
       bootDiskSize: 50
-  # Priority 3: On-Demand n2-standard-2 (Intel Ice Lake) fallback if Spot is stocked out region-wide
+  # Priority 3: Spot c4a-standard-2 (Google Axion ARM64, Neoverse V2) fallback
+  - machineType: c4a-standard-2
+    spot: true
+    storage:
+      bootDiskType: hyperdisk-balanced
+      bootDiskSize: 50
+  # Priority 4: Spot c4a-standard-4 (Google Axion ARM64, Neoverse V2) fallback
+  - machineType: c4a-standard-4
+    spot: true
+    storage:
+      bootDiskType: hyperdisk-balanced
+      bootDiskSize: 50
+  # Priority 5: On-Demand n2-standard-2 (x86 Intel Ice Lake) fallback if Spot is stocked out
   - machineType: n2-standard-2
     minCpuPlatform: "Intel Ice Lake"
     spot: false
     storage:
       bootDiskType: pd-balanced
+      bootDiskSize: 50
+  # Priority 6: On-Demand c4a-standard-2 (Google Axion ARM64) fallback if x86 is unavailable
+  - machineType: c4a-standard-2
+    spot: false
+    storage:
+      bootDiskType: hyperdisk-balanced
       bootDiskSize: 50
