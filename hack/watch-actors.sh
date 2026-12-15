@@ -50,7 +50,7 @@ else
     echo "================================================================================"
     echo ""
     echo "--- GKE Nodes & WorkerPool (Scale-to-Zero) ---"
-    kubectl get nodes -o custom-columns='NAME:.metadata.name,STATUS:.status.conditions[-1].type,POOL:.metadata.labels.cloud\.google\.com/gke-nodepool,SPOT:.metadata.labels.cloud\.google\.com/gke-spot,MACHINE:.metadata.labels.node\.kubernetes\.io/instance-type,EXTERNAL-IP:.status.addresses[?(@.type=="ExternalIP")].address' 2>/dev/null || true
+    kubectl get nodes -o custom-columns='NAME:.metadata.name,STATUS:.status.conditions[-1].type,POOL:.metadata.labels.cloud\.google\.com/gke-nodepool,ARCH:.metadata.labels.kubernetes\.io/arch,SPOT:.metadata.labels.cloud\.google\.com/gke-spot,MACHINE:.metadata.labels.node\.kubernetes\.io/instance-type,EXTERNAL-IP:.status.addresses[?(@.type=="ExternalIP")].address' 2>/dev/null || true
     kubectl get workerpool -n "${NAMESPACE}" factorio -o custom-columns='NAME:.metadata.name,SPEC_REPLICAS:.spec.replicas,READY_REPLICAS:.status.readyReplicas' 2>/dev/null || true
     echo ""
     echo "--- Substrate Actors (kubectl-ate get actors -a ${ATESPACE}) ---"

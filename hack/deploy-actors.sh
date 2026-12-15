@@ -42,12 +42,13 @@ deploy_template() {
   new_sidecar_image="$(echo "${rendered_template}" | grep -A2 'name: sidecar' | awk '/image:/ {print $2}')"
 
   if run_kubectl_ate get actor-template "${ACTOR_TEMPLATE}" -a "${ATESPACE}" >/dev/null 2>&1; then
-    local tmpl_json snap_uri cur_factorio_image old_uid
+    local tmpl_json snap_uri cur_factorio_image cur_sidecar_image old_uid
     tmpl_json="$(run_kubectl_ate get actor-template "${ACTOR_TEMPLATE}" -a "${ATESPACE}" -o json)"
     snap_uri="$(echo "${tmpl_json}" | jq -r '.status.goldenSnapshotStatus.goldenTag.name // empty')"
     cur_factorio_image="$(echo "${tmpl_json}" | jq -r '.containers[] | select(.name=="factorio") | .image // empty')"
-    if [[ -n "${snap_uri}" && "${cur_factorio_image}" == "${FACTORIO_IMAGE}" && "${RECREATE_TEMPLATE:-false}" != "true" ]]; then
-      ok "ActorTemplate ${ATESPACE}/${ACTOR_TEMPLATE} up to date (factorio=${cur_factorio_image})"
+    cur_sidecar_image="$(echo "${tmpl_json}" | jq -r '.containers[] | select(.name=="sidecar") | .image // empty')"
+    if [[ -n "${snap_uri}" && "${cur_factorio_image}" == "${FACTORIO_IMAGE}" && "${cur_sidecar_image}" == "${new_sidecar_image}" && "${RECREATE_TEMPLATE:-false}" != "true" ]]; then
+      ok "ActorTemplate ${ATESPACE}/${ACTOR_TEMPLATE} up to date (factorio=${cur_factorio_image}, sidecar=${cur_sidecar_image})"
       return 0
     fi
   fi

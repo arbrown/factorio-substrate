@@ -103,6 +103,7 @@ done
 step "Right-sizing ate-system control plane requests for ${CONTROL_POOL_MACHINE_TYPE}"
 kubectl patch ds -n ate-system atelet \
   -p '{"spec":{"template":{"metadata":{"annotations":{"cluster-autoscaler.kubernetes.io/safe-to-evict":"true"}}}}}' >/dev/null || true
+ensure_atelet_arm64_toleration
 atelet_patch="$(kubectl get ds -n ate-system atelet -o json | jq -c '
   [
     (.spec.template.spec.containers // [] | to_entries[] | select(.value.resources.requests != null) |

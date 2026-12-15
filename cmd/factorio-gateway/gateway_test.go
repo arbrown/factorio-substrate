@@ -383,6 +383,58 @@ func (s *fakeWorkerPoolScaler) calls() []int32 {
 	return append([]int32(nil), s.scaleCalls...)
 }
 
+func TestGatewayWorkerPoolExternalAndManualScaleUpGraceWindow(t *testing.T) {
+	scaler := &fakeWorkerPoolScaler{
+		status: WorkerPoolStatus{SpecReplicas: 0, ReadyReplicas: 0},
+	}
+	gw := NewGateway(GatewayConfig{
+		WorkerPoolNamespace:   "factorio",
+		WorkerPoolName:        "factorio",
+		WorkerPoolIdleTimeout: 2 * time.Minute,
+		MaxActiveWorlds:       1,
+		Scaler:                scaler,
+		Routes: []RouteSpec{
+			{UDPPort: 0, Atespace: "factorio", Actor: "world-vanilla"},
+		},
+	}, &fakeSuspender{})
+
+	t0 := time.Date(2026, 12, 2, 21, 0, 0, 0, time.UTC)
+	// Initial check observes pool already at 0 replicas.
+	gw.maybeScaleDownWorkerPool(context.Background(), t0, 22*time.Hour)
+
+	// Simulate external kubectl patch scaling 0 -> 1 after 22h idle.
+	scaler.mu.Lock()
+	scaler.status = WorkerPoolStatus{SpecReplicas: 1, ReadyReplicas: 0}
+	scaler.mu.Unlock()
+
+	// Next poll (15s later) detects external 0 -> 1 and grants a fresh 2m grace window.
+	gw.maybeScaleDownWorkerPool(context.Background(), t0.Add(15*time.Second), 22*time.Hour)
+	scaler.mu.Lock()
+	got := scaler.status.SpecReplicas
+	scaler.mu.Unlock()
+	if got != 1 {
+		t.Fatalf("expected WorkerPool to stay at 1 during external scale-up grace window, got %d", got)
+	}
+
+	// Still inside grace window (+1m30s after detection): must not scale down.
+	gw.maybeScaleDownWorkerPool(context.Background(), t0.Add(105*time.Second), 22*time.Hour)
+	scaler.mu.Lock()
+	got = scaler.status.SpecReplicas
+	scaler.mu.Unlock()
+	if got != 1 {
+		t.Fatalf("expected WorkerPool to stay at 1 before grace expiry, got %d", got)
+	}
+
+	// Once WorkerPoolIdleTimeout (2m) elapses after external scale-up, scale back to 0.
+	gw.maybeScaleDownWorkerPool(context.Background(), t0.Add(136*time.Second), 22*time.Hour)
+	scaler.mu.Lock()
+	got = scaler.status.SpecReplicas
+	scaler.mu.Unlock()
+	if got != 0 {
+		t.Fatalf("expected WorkerPool to scale back to 0 after grace expiry, got %d", got)
+	}
+}
+
 func TestGatewayWorkerPoolScaleToZeroAndColdWake(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 
@@ -851,5 +903,176 @@ func TestGatewayDropsLinkLocalAndDNSPackets(t *testing.T) {
 	}
 	if clients != 0 {
 		t.Fatalf("len(clientAddrs) = %d, want 0", clients)
+	}
+}
+
+func TestGatewayWakeHoldBlocksLiveClientKeepalivesDuringSuspend(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/prepare-suspend" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"save_output":"Saving the map"}`))
+			return
+		}
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		for {
+			mt, frame, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			clientAddr, payload, err := tunnelproto.DecodeFrame(frame)
+			if err != nil {
+				continue
+			}
+			replyFrame, _ := tunnelproto.EncodeFrame(clientAddr, append([]byte("ok:"), payload...))
+			_ = ws.WriteMessage(mt, replyFrame)
+		}
+	}))
+	defer routerSrv.Close()
+
+	routerHost := strings.TrimPrefix(routerSrv.URL, "http://")
+	suspender := &fakeSuspender{}
+	gw := NewGateway(GatewayConfig{
+		UDPBindIP:          "127.0.0.1",
+		RouterHTTPAddr:     routerHost,
+		IdleTimeout:        10 * time.Second,
+		WSRotateInterval:   10 * time.Second,
+		MaxActiveWorlds:    1,
+		RequireFactorioPkt: false,
+		Routes: []RouteSpec{
+			{UDPPort: 0, Atespace: "factorio", Actor: "world-vanilla"},
+			{UDPPort: 0, Atespace: "factorio", Actor: "world-deathworld"},
+		},
+	}, suspender)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := gw.Start(ctx); err != nil {
+		t.Fatalf("gw.Start failed: %v", err)
+	}
+	defer gw.Close()
+
+	vanillaWT := gw.worlds["factorio/world-vanilla"]
+	deathWT := gw.worlds["factorio/world-deathworld"]
+	clientConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP failed: %v", err)
+	}
+	defer clientConn.Close()
+
+	// 1. Wake world-vanilla normally.
+	probe := tunnelproto.BuildFactorioProbePacket(42)
+	_, _ = clientConn.WriteToUDP(probe, vanillaWT.LocalUDPAddr().(*net.UDPAddr))
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1024)
+	if _, _, err := clientConn.ReadFromUDP(buf); err != nil {
+		t.Fatalf("initial wake ReadFromUDP failed: %v", err)
+	}
+	if got := vanillaWT.wakeCount.Load(); got != 1 {
+		t.Fatalf("wakeCount after initial wake = %d, want 1", got)
+	}
+
+	// 2. Suspend with hold=true (simulates planned cross-arch switch).
+	suspReq := httptest.NewRequest(http.MethodPost, "/suspend?actor=factorio/world-vanilla&hold=true&ttl=5m&reason=arch-switch", nil)
+	suspRec := httptest.NewRecorder()
+	gw.HTTPHandler().ServeHTTP(suspRec, suspReq)
+	if suspRec.Code != http.StatusOK {
+		t.Fatalf("/suspend?hold=true failed: code=%d body=%s", suspRec.Code, suspRec.Body.String())
+	}
+
+	// 3. Blast both mid-session Factorio keepalives (0x06...) and fresh ConnectionRequest packets.
+	keepalive := []byte{0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+	for i := 0; i < 5; i++ {
+		_, _ = clientConn.WriteToUDP(keepalive, vanillaWT.LocalUDPAddr().(*net.UDPAddr))
+		_, _ = clientConn.WriteToUDP(probe, vanillaWT.LocalUDPAddr().(*net.UDPAddr))
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && vanillaWT.holdDropped.Load() < 10 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := vanillaWT.holdDropped.Load(); got != 10 {
+		t.Fatalf("holdDropped = %d, want 10", got)
+	}
+	if got := vanillaWT.wakeCount.Load(); got != 1 {
+		t.Fatalf("wakeCount changed while held: got %d, want 1", got)
+	}
+	vanillaWT.mu.Lock()
+	st := vanillaWT.state
+	vanillaWT.mu.Unlock()
+	if st != WorldStateSuspended {
+		t.Fatalf("state while held = %q, want %q", st, WorldStateSuspended)
+	}
+
+	// Verify /status reports wake_held=true and hold_dropped=10.
+	stReq := httptest.NewRequest(http.MethodGet, "/status", nil)
+	stRec := httptest.NewRecorder()
+	gw.HTTPHandler().ServeHTTP(stRec, stReq)
+	var statusPayload struct {
+		Worlds []struct {
+			Actor          string `json:"actor"`
+			WakeHeld       bool   `json:"wake_held"`
+			WakeHoldReason string `json:"wake_hold_reason"`
+			HoldDropped    uint64 `json:"hold_dropped"`
+		} `json:"worlds"`
+	}
+	if err := json.Unmarshal(stRec.Body.Bytes(), &statusPayload); err != nil {
+		t.Fatalf("unmarshal /status failed: %v", err)
+	}
+	var sawVanilla bool
+	for _, w := range statusPayload.Worlds {
+		if w.Actor == "factorio/world-vanilla" {
+			sawVanilla = true
+			if !w.WakeHeld || w.WakeHoldReason != "arch-switch" || w.HoldDropped != 10 {
+				t.Fatalf("unexpected /status world hold fields: %+v", w)
+			}
+		}
+	}
+	if !sawVanilla {
+		t.Fatalf("world-vanilla missing from /status")
+	}
+
+	// 4. Release hold explicitly; next UDP packet immediately wakes world-vanilla.
+	relReq := httptest.NewRequest(http.MethodPost, "/hold?actor=factorio/world-vanilla&enabled=false", nil)
+	relRec := httptest.NewRecorder()
+	gw.HTTPHandler().ServeHTTP(relRec, relReq)
+	if relRec.Code != http.StatusOK {
+		t.Fatalf("/hold release failed: code=%d body=%s", relRec.Code, relRec.Body.String())
+	}
+	_, _ = clientConn.WriteToUDP(probe, vanillaWT.LocalUDPAddr().(*net.UDPAddr))
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := clientConn.ReadFromUDP(buf); err != nil {
+		t.Fatalf("post-release wake ReadFromUDP failed: %v", err)
+	}
+	if got := vanillaWT.wakeCount.Load(); got != 2 {
+		t.Fatalf("wakeCount after release = %d, want 2", got)
+	}
+
+	// 5. Test actor=all hold with short safety TTL expiry (never permanently locks players out).
+	allReq := httptest.NewRequest(http.MethodPost, "/hold?actor=all&enabled=true&ttl=120ms&reason=ttl-test", nil)
+	allRec := httptest.NewRecorder()
+	gw.HTTPHandler().ServeHTTP(allRec, allReq)
+	if allRec.Code != http.StatusOK {
+		t.Fatalf("/hold?actor=all failed: code=%d body=%s", allRec.Code, allRec.Body.String())
+	}
+	_, _ = clientConn.WriteToUDP(probe, deathWT.LocalUDPAddr().(*net.UDPAddr))
+	deadline = time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && deathWT.holdDropped.Load() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if deathWT.holdDropped.Load() != 1 || deathWT.wakeCount.Load() != 0 {
+		t.Fatalf("expected actor=all hold to drop deathworld wake (dropped=%d, wakes=%d)", deathWT.holdDropped.Load(), deathWT.wakeCount.Load())
+	}
+	time.Sleep(150 * time.Millisecond)
+	_, _ = clientConn.WriteToUDP(probe, deathWT.LocalUDPAddr().(*net.UDPAddr))
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := clientConn.ReadFromUDP(buf); err != nil {
+		t.Fatalf("post-TTL wake ReadFromUDP failed: %v", err)
+	}
+	if got := deathWT.wakeCount.Load(); got != 1 {
+		t.Fatalf("deathworld wakeCount after TTL expiry = %d, want 1", got)
 	}
 }

@@ -26,7 +26,7 @@ deploy_namespace() {
 }
 
 deploy_computeclass() {
-  step "Applying ComputeClass (manifests/computeclass.yaml, zones=${WORKER_ZONES})"
+  step "Applying ComputeClass (manifests/computeclass.yaml, zones=${WORKER_ZONES}, primary_arch=${PRIMARY_ARCH})"
   render_computeclass_yaml | kubectl apply -f -
   ok "ComputeClass factorio-substrate-worker ready"
 }
@@ -37,6 +37,7 @@ ensure_atelet_eviction_and_delays() {
   kubectl patch ds -n ate-system atelet \
     -p '{"spec":{"template":{"metadata":{"annotations":{"cluster-autoscaler.kubernetes.io/safe-to-evict":"true"}}}}}' \
     >/dev/null 2>&1 || true
+  ensure_atelet_arm64_toleration
   if ! kubectl get ds -n ate-system atelet -o jsonpath='{.spec.template.spec.containers[0].args[*]}' 2>/dev/null | grep -q -- '--snapshot-upload-delay='; then
     step "Configuring atelet background snapshot upload (2s) and detach (30s) delays for scale-to-zero"
     kubectl patch ds -n ate-system atelet --type=json \

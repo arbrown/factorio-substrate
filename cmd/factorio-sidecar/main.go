@@ -36,6 +36,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -610,6 +611,7 @@ func (s *SidecarServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"actor":           actorName,
 		"atespace":        s.readSystemInfo("atespace"),
 		"uid":             s.readSystemInfo("actor-uid"),
+		"arch":            runtime.GOARCH,
 		"server_name":     spec.ServerName,
 		"map_preset":      spec.MapGenPreset,
 		"world_ready":     s.isTargetWorldReady(),

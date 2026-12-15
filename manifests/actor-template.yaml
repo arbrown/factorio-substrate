@@ -57,6 +57,11 @@ containers:
     fi
     rm -f /factorio/saves/*.tmp.zip
 
+    FACTORIO_BIN="/opt/factorio/bin/x64/factorio"
+    if [ "$(uname -m)" = "aarch64" ] && [ -x /opt/factorio/bin/arm64/factorio ]; then
+      FACTORIO_BIN="/opt/factorio/bin/arm64/factorio"
+    fi
+
     fetch_sidecar() {
       local attempt
       for attempt in $(seq 1 100); do
@@ -90,17 +95,17 @@ containers:
         PRESET="$(fetch_sidecar "preset" | tr -d '\r\n')"
         rm -f /factorio/saves/*.zip /factorio/saves/*.tmp.zip
         if [ "${TARGET_ACTOR}" = "golden" ]; then
-          /opt/factorio/bin/x64/factorio \
+          "${FACTORIO_BIN}" \
             -c /factorio/config/config.ini \
             --create /factorio/saves/_autosave1.zip
         else
-          if ! /opt/factorio/bin/x64/factorio \
+          if ! "${FACTORIO_BIN}" \
             -c /factorio/config/config.ini \
             --create /factorio/saves/_autosave1.zip \
             --preset "${PRESET}" \
             --map-gen-settings /factorio/config/map-gen-settings.json; then
             echo "WARN: --map-gen-settings failed; falling back to --preset ${PRESET}"
-            /opt/factorio/bin/x64/factorio \
+            "${FACTORIO_BIN}" \
               -c /factorio/config/config.ini \
               --create /factorio/saves/_autosave1.zip \
               --preset "${PRESET}"
@@ -110,7 +115,7 @@ containers:
         IS_NEW_MAP="true"
       fi
 
-      /opt/factorio/bin/x64/factorio \
+      "${FACTORIO_BIN}" \
         -c /factorio/config/config.ini \
         --port 34197 \
         --server-settings /factorio/config/server-settings.json \

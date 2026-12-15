@@ -55,10 +55,14 @@ Connecting to `:34197` wakes `world-vanilla` into the warm worker pod. Connectin
 ### Scale-to-Zero & Multi-Zone Spot Cascade Architecture ("Option A" + `ComputeClass`)
 For personal/home use, keeping worker nodes running 24/7 or paying for cloud LoadBalancers is wasteful. We implement **Option A Scale-to-Zero with Spot VMs, a multi-zone GKE `ComputeClass` cascade, and hostPort ingress**, minimizing cluster footprint and operational overhead:
 1. **Always-On Spot Control Plane (`control-pool`):** 1x `e2-medium` Spot node (30GB pd-standard) pinned to `us-central1-a`. Runs the Substrate control plane (`ate-api-server`, `ate-controller`, `atenet-router`, `atenet-egress`, `podcertificate-controller`), `factorio-gateway`, and `postgres-0` (right-sized from 500Gi to 10Gi).
-2. **Multi-Zone GKE `ComputeClass` Worker Cascade (`factorio-substrate-worker`):** `0 -> N` autoscaling across all 4 zones in `us-central1` (`us-central1-a`, `us-central1-b`, `us-central1-c`, `us-central1-f`) with `locationPolicy: ANY`, `activeMigration.optimizeRulePriority: true`, and `minCpuPlatform: "Intel Ice Lake"` across every tier so gVisor memory checkpoints remain CPUID-compatible:
-   - **Priority 1:** Spot `n2-standard-2` (Intel Ice Lake) in any zone
-   - **Priority 2:** Spot `n2-standard-4` (Intel Ice Lake) in any zone if `n2-standard-2` Spot is stocked out
-   - **Priority 3:** On-Demand `n2-standard-2` (Intel Ice Lake) fallback if Spot is stocked out region-wide
+2. **Multi-Zone, Multi-Architecture GKE `ComputeClass` Worker Cascade (`factorio-substrate-worker`):** `0 -> N` autoscaling across all 4 zones in `us-central1` (`us-central1-a`, `us-central1-b`, `us-central1-c`, `us-central1-f`) with `locationPolicy: ANY` and `activeMigration.optimizeRulePriority: true`. Spot capacity across both x86 (`n2`, Intel Ice Lake, `pd-balanced`) and **Google Axion ARM64** (`c4a`, Neoverse V2, `hyperdisk-balanced`) is exhausted before falling back to On-Demand (set `PRIMARY_ARCH=arm64` to rank Axion first):
+   - **Priority 1:** Spot `n2-standard-2` (`amd64`, Intel Ice Lake, `pd-balanced`) in any zone
+   - **Priority 2:** Spot `n2-standard-4` (`amd64`, Intel Ice Lake, `pd-balanced`) in any zone
+   - **Priority 3:** Spot `c4a-standard-2` (`arm64`, Google Axion, `hyperdisk-balanced`) in any zone
+   - **Priority 4:** Spot `c4a-standard-4` (`arm64`, Google Axion, `hyperdisk-balanced`) in any zone
+   - **Priority 5:** On-Demand `n2-standard-2` (`amd64`, Intel Ice Lake, `pd-balanced`) fallback
+   - **Priority 6:** On-Demand `c4a-standard-2` (`arm64`, Google Axion, `hyperdisk-balanced`) fallback
+   - Same-architecture restores use sub-second `SNAPSHOT_FIDELITY_MEMORY` (~170–415ms worker restore). Cross-architecture hops (`amd64` ↔ `arm64`) automatically downgrade a single restore to `SNAPSHOT_FIDELITY_ROOTFS` (~4.7–6.3s worker restore), reloading the RCON-saved `/factorio/saves/_autosave1.zip` onto the target architecture's native container image with zero tick rollback; the very next suspend stamps the new architecture and resumes `SNAPSHOT_FIDELITY_MEMORY`. (Manual switching: `make switch-arch ARCH=arm64|amd64|auto`, `make arch-status`.)
 3. **30-Second Spot Preemption Shield (`EvacuatePreemptingWorkers`):** `factorio-gateway` watches worker nodes every 1s for `cloud.google.com/impending-node-termination` / `TerminationNotice` / unschedulable cordons. When triggered, it immediately surges `WorkerPool` `spec.replicas` to `MaxActiveWorlds+1`, checkpoints running worlds to GCS via RCON `/server-save` + `SuspendActor` (~2.5–3.5s, comfortably inside GCE's 30s termination grace window), force-deletes the dying worker pod, and auto-resumes onto the replacement `ComputeClass` node with zero item or save loss.
 4. **Direct `hostPort` Ingress & Link-Local/DNS Filtering:** Replaces the GKE `LoadBalancer` Service with direct node `hostPort` bindings on `factorio-gateway` (`strategy: Recreate`) coupled with a GCP VPC firewall rule (`<CLUSTER_NAME>-allow-udp-hostport`) allowing `udp:34197-34297` (101 ports). Adding any number of maps to [`manifests/actors.yaml`](manifests/actors.yaml) or `WORLDS_LIST` in `.env` automatically binds and exposes their ports without hitting LoadBalancer forwarding rule limits. Because Linux ephemeral client ports (`32768–60999`) overlap `34197+`, `factorio-gateway` drops link-local (`169.254.0.0/16`, `fe80::/10`), bogon/multicast, and DNS source port `53` packets before waking Actors so node-local GCE metadata DNS replies (`169.254.169.254:53`) never trigger phantom wakes.
 5. **Gateway Ingress Cold Wake & Automatic Scale-to-Zero:** On the first inbound UDP packet, `factorio-gateway` scales `WorkerPool/factorio` `0 -> 1`. When all worlds remain suspended for `--workerpool-idle-timeout` (default `2m`), `factorio-gateway` scales `WorkerPool/factorio` `1 -> 0` so GKE NAP reclaims worker nodes to zero.
@@ -101,7 +105,7 @@ Because Steam auto-updates players' Factorio clients whenever Wube releases a ne
   - `create-cluster.sh`, `gcp-resources.sh`, `install-substrate.sh`, `setup-cost-optimized-pools.sh`, `observability.sh` — Infrastructure, Substrate installation, & observability toggles.
   - `deploy-k8s.sh`, `deploy-actors.sh`, `deploy.sh` — Granular manifest application (`namespace`, `computeclass`, `workerpool`, `gateway`, `actor-template`, `actors`).
   - `teardown.sh`, `delete-cluster.sh` — Workload, GCP, and GKE cluster cleanup (`make teardown`, `make destroy`).
-  - `test-e2e.sh`, `prove-e2e.sh`, `test-spot-cascade-preemption.sh`, `watch-actors.sh` — Automated verification, Spot preemption cascade testing, and live monitoring.
+  - `test-e2e.sh`, `prove-e2e.sh`, `test-spot-cascade-preemption.sh`, `test-arch-migration.sh`, `switch-arch.sh`, `watch-actors.sh` — Automated verification, Spot preemption cascade testing, x86 ↔ Axion switching & round-trip migration proof, and live monitoring.
 - [`TRADEOFFS.md`](TRADEOFFS.md) — Explicit record of all architectural trade-offs and design decisions.
 
 ---
@@ -168,6 +172,18 @@ make check-update
 
 # Simulate a 2-hop GCE Spot preemption cascade (cold ComputeClass replacement + warm standby):
 make test-preemption
+
+# Inspect ComputeClass priorities, WorkerPool arch affinity, & per-Actor snapshot architectures:
+make arch-status
+
+# Manually switch worker architecture (cleanly RCON-saves & suspends running worlds first):
+make switch-arch ARCH=arm64 WAKE=world-vanilla     # Pin to Google Axion (c4a)
+make switch-arch ARCH=amd64 WAKE=world-vanilla     # Pin to x86 Intel Ice Lake (n2)
+make switch-arch ARCH=auto                         # Restore automatic mixed-arch fallback
+make switch-arch ARCH=arm64 RECREATE_TEMPLATE=true # Rebuild Golden Snapshot natively on Axion
+
+# Automated 5-phase x86 <-> Axion round-trip migration, tick continuity, & Golden Snapshot proof:
+make test-arch-migration
 ```
 
 To also verify the automatic idle-timeout RCON save + suspend cycle using a shortened 30-second timeout (and automatically restore the 10-minute timeout afterward):

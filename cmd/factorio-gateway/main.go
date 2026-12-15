@@ -52,7 +52,11 @@ import (
 	"google.golang.org/grpc/credentials"
 )
 
-const targetActorHeader = "ate-target-actor"
+const (
+	targetActorHeader  = "ate-target-actor"
+	defaultWakeHoldTTL = 5 * time.Minute
+	maxWakeHoldTTL     = 30 * time.Minute
+)
 
 // ActorSuspender abstracts the Substrate Control Plane SuspendActor RPC so the
 // gateway can be unit-tested without a live ate-api-server.
@@ -81,6 +85,7 @@ type PreemptingWorkerPod struct {
 	NodeName    string `json:"node_name"`
 	Zone        string `json:"zone"`
 	MachineType string `json:"machine_type"`
+	Arch        string `json:"arch,omitempty"`
 	Spot        string `json:"spot"`
 	Reason      string `json:"reason"`
 }
@@ -294,6 +299,7 @@ func (s *k8sWorkerPoolScaler) inspectNodePreemption(ctx context.Context, token, 
 		NodeName:    nodeName,
 		Zone:        node.Metadata.Labels["topology.kubernetes.io/zone"],
 		MachineType: node.Metadata.Labels["node.kubernetes.io/instance-type"],
+		Arch:        node.Metadata.Labels["kubernetes.io/arch"],
 		Spot:        node.Metadata.Labels["cloud.google.com/gke-spot"],
 	}
 	for _, cond := range node.Status.Conditions {
@@ -712,10 +718,13 @@ type WorldTunnel struct {
 	lastResumeLatency time.Duration
 	lastClientVersion string
 	lastServerVersion string
+	wakeHeldUntil     time.Time
+	wakeHoldReason    string
 
 	packetsRx      atomic.Uint64
 	packetsTx      atomic.Uint64
 	scannerDropped atomic.Uint64
+	holdDropped    atomic.Uint64
 	wakeCount      atomic.Uint64
 	suspendCount   atomic.Uint64
 }
@@ -748,6 +757,7 @@ type Gateway struct {
 	workerPoolStatus  WorkerPoolStatus
 	lastScaleCheck    time.Time
 	lastScaleTime     time.Time
+	lastScaleUpTime   time.Time
 	lastScaleReason   string
 	scaleUpCount      atomic.Uint64
 	scaleDownCount    atomic.Uint64
@@ -921,6 +931,11 @@ func (wt *WorldTunnel) handleInboundUDP(ctx context.Context, raddr *net.UDPAddr,
 	state := wt.state
 
 	if state == WorldStateSuspended || state == WorldStateSuspending {
+		if wt.isWakeHeldLocked(now) {
+			wt.holdDropped.Add(1)
+			wt.mu.Unlock()
+			return
+		}
 		if !wt.shouldWakeLocked(clientKey, pkt, now) {
 			wt.scannerDropped.Add(1)
 			wt.mu.Unlock()
@@ -978,6 +993,33 @@ func (wt *WorldTunnel) handleInboundUDP(ctx context.Context, raddr *net.UDPAddr,
 	if hasClientVer && wt.gw.isClientNewerThanServer(clientVer) {
 		go wt.gw.handleReactiveVersionMismatch(ctx, wt, clientVer)
 	}
+}
+
+func (wt *WorldTunnel) isWakeHeldLocked(now time.Time) bool {
+	if wt.wakeHeldUntil.IsZero() {
+		return false
+	}
+	if !now.Before(wt.wakeHeldUntil) {
+		wt.wakeHeldUntil = time.Time{}
+		wt.wakeHoldReason = ""
+		return false
+	}
+	return true
+}
+
+func (wt *WorldTunnel) setWakeHold(until time.Time, reason string) (bool, time.Time, string) {
+	wt.mu.Lock()
+	defer wt.mu.Unlock()
+	if until.IsZero() {
+		wt.wakeHeldUntil = time.Time{}
+		wt.wakeHoldReason = ""
+		return false, time.Time{}, ""
+	}
+	wt.wakeHeldUntil = until
+	wt.wakeHoldReason = reason
+	clear(wt.pendingByClient)
+	clear(wt.burstTracker)
+	return true, wt.wakeHeldUntil, wt.wakeHoldReason
 }
 
 // shouldWakeLocked determines whether an inbound UDP packet to a SUSPENDED
@@ -1057,7 +1099,9 @@ func (gw *Gateway) ensureWorkerPoolScaledUp(ctx context.Context, reason string) 
 		}
 		gw.scaleUpCount.Add(1)
 		gw.workerPoolStatus = updated
-		gw.lastScaleTime = time.Now()
+		now := time.Now()
+		gw.lastScaleTime = now
+		gw.lastScaleUpTime = now
 		gw.lastScaleReason = reason
 	}
 }
@@ -1073,6 +1117,8 @@ func (gw *Gateway) maybeScaleDownWorkerPool(ctx context.Context, now time.Time, 
 		return
 	}
 
+	prevSpec := gw.workerPoolStatus.SpecReplicas
+	firstCheck := gw.lastScaleCheck.IsZero()
 	cur, err := gw.scaler.GetWorkerPoolStatus(ctx, gw.cfg.WorkerPoolNamespace, gw.cfg.WorkerPoolName)
 	if err != nil {
 		slog.Warn("Failed to check WorkerPool status for scale down", "err", err)
@@ -1082,6 +1128,23 @@ func (gw *Gateway) maybeScaleDownWorkerPool(ctx context.Context, now time.Time, 
 	gw.lastScaleCheck = now
 
 	if cur.SpecReplicas > 0 {
+		if prevSpec == 0 && !firstCheck {
+			// An external caller (kubectl patch, switch-arch, demo script) scaled the
+			// pool 0 -> >0 while worlds were long-suspended; grant a fresh grace window.
+			gw.lastScaleUpTime = now
+			gw.lastScaleTime = now
+			gw.lastScaleReason = "external-scale-up"
+			slog.Info("Detected external WorkerPool scale-up; starting idle grace window",
+				"namespace", gw.cfg.WorkerPoolNamespace,
+				"name", gw.cfg.WorkerPoolName,
+				"spec_replicas", cur.SpecReplicas,
+				"idle_timeout", gw.cfg.WorkerPoolIdleTimeout,
+			)
+			return
+		}
+		if !gw.lastScaleUpTime.IsZero() && now.Sub(gw.lastScaleUpTime) < gw.cfg.WorkerPoolIdleTimeout {
+			return
+		}
 		slog.Info("All Factorio worlds suspended for WorkerPool idle timeout; scaling WorkerPool to 0",
 			"namespace", gw.cfg.WorkerPoolNamespace,
 			"name", gw.cfg.WorkerPoolName,
@@ -1633,17 +1696,23 @@ func (gw *Gateway) idleReaperLoop(ctx context.Context) {
 			return
 		case now := <-ticker.C:
 			allSuspended := true
+			anyWakeHeld := false
 			var latestSuspendedChange time.Time
 
 			for _, wt := range gw.worlds {
 				wt.mu.Lock()
 				st := wt.state
+				held := wt.isWakeHeldLocked(now)
 				lastActivity := wt.lastOutboundReply
 				if lastActivity.IsZero() {
 					lastActivity = wt.lastStateChange
 				}
 				changeTime := wt.lastStateChange
 				wt.mu.Unlock()
+
+				if held {
+					anyWakeHeld = true
+				}
 
 				if st == WorldStateRunning {
 					allSuspended = false
@@ -1668,7 +1737,7 @@ func (gw *Gateway) idleReaperLoop(ctx context.Context) {
 				gw.checkAndEvacuatePreemptingWorkers(ctx)
 			}
 
-			if allSuspended && !gw.upgradeInProgress.Load() {
+			if allSuspended && !anyWakeHeld && !gw.upgradeInProgress.Load() {
 				// Do not scale down WorkerPool if the ActorTemplate's Golden Snapshot is not ready yet!
 				if gw.tmplMgr != nil {
 					info, err := gw.tmplMgr.GetTemplateInfo(ctx, gw.cfg.TemplateAtespace, gw.cfg.TemplateName)
@@ -1738,6 +1807,8 @@ func (wt *WorldTunnel) suspendNow(ctx context.Context, reason string) error {
 	wt.state = WorldStateSuspended
 	wt.lastStateChange = time.Now()
 	wt.lastOutboundReply = time.Time{}
+	clear(wt.pendingByClient)
+	clear(wt.burstTracker)
 	wt.suspendCount.Add(1)
 	wt.mu.Unlock()
 	return suspendErr
@@ -1816,7 +1887,9 @@ func (gw *Gateway) EvacuatePreemptingWorkers(ctx context.Context, pods []Preempt
 		gw.scaleMu.Lock()
 		if updated, err := gw.scaler.SetWorkerPoolReplicas(ctx, gw.cfg.WorkerPoolNamespace, gw.cfg.WorkerPoolName, surgeTarget); err == nil {
 			gw.workerPoolStatus = updated
-			gw.lastScaleTime = time.Now()
+			now := time.Now()
+			gw.lastScaleTime = now
+			gw.lastScaleUpTime = now
 			gw.lastScaleReason = "preemption-surge:" + trigger
 		}
 		gw.scaleMu.Unlock()
@@ -1871,9 +1944,19 @@ func (gw *Gateway) EvacuatePreemptingWorkers(ctx context.Context, pods []Preempt
 	}
 
 	// 4. Immediately transition evacuated worlds back to WorldStateResuming so
-	// they reconnect via atenet-router onto the replacement ComputeClass node.
+	// they reconnect via atenet-router onto the replacement ComputeClass node
+	// (unless an explicit wake-hold is active for a planned architecture switch).
 	for _, wt := range resumeTargets {
 		wt.mu.Lock()
+		if wt.isWakeHeldLocked(time.Now()) {
+			reason := wt.wakeHoldReason
+			wt.mu.Unlock()
+			slog.Info("Spot Preemption Shield: keeping evacuated world suspended due to active wake hold",
+				"actor", wt.spec.ActorRef(),
+				"reason", reason,
+			)
+			continue
+		}
 		wt.state = WorldStateResuming
 		wt.lastStateChange = time.Now()
 		wt.wakeCount.Add(1)
@@ -1918,6 +2001,7 @@ func (gw *Gateway) HTTPHandler() http.Handler {
 	mux.HandleFunc("/status", gw.handleStatus)
 	mux.HandleFunc("/world-status", gw.handleWorldStatus)
 	mux.HandleFunc("/suspend", gw.handleManualSuspend)
+	mux.HandleFunc("/hold", gw.handleWakeHold)
 	mux.HandleFunc("/scale", gw.handleManualScale)
 	mux.HandleFunc("/evacuate", gw.handleManualEvacuate)
 	mux.HandleFunc("/check-update", gw.handleCheckUpdate)
@@ -1965,6 +2049,9 @@ func (gw *Gateway) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		clients := len(wt.clientAddrs)
 		clientVer := wt.lastClientVersion
 		srvVer := wt.lastServerVersion
+		wakeHeld := wt.isWakeHeldLocked(now)
+		wakeHeldUntil := wt.wakeHeldUntil
+		wakeHoldReason := wt.wakeHoldReason
 		wt.mu.Unlock()
 
 		var idleSec float64
@@ -1982,7 +2069,7 @@ func (gw *Gateway) handleStatus(w http.ResponseWriter, _ *http.Request) {
 			}
 		}
 
-		worlds = append(worlds, map[string]any{
+		worldMap := map[string]any{
 			"udp_port":               r.UDPPort,
 			"actor":                  r.ActorRef(),
 			"state":                  st,
@@ -1992,12 +2079,21 @@ func (gw *Gateway) handleStatus(w http.ResponseWriter, _ *http.Request) {
 			"packets_rx":             wt.packetsRx.Load(),
 			"packets_tx":             wt.packetsTx.Load(),
 			"scanner_dropped":        wt.scannerDropped.Load(),
+			"hold_dropped":           wt.holdDropped.Load(),
+			"wake_held":              wakeHeld,
 			"wake_count":             wt.wakeCount.Load(),
 			"suspend_count":          wt.suspendCount.Load(),
 			"last_resume_latency_ms": resumeMs,
 			"idle_seconds":           int(idleSec),
 			"idle_remaining_seconds": int(remainingSec),
-		})
+		}
+		if wakeHeld {
+			worldMap["wake_held_until"] = wakeHeldUntil.UTC().Format(time.RFC3339)
+			if wakeHoldReason != "" {
+				worldMap["wake_hold_reason"] = wakeHoldReason
+			}
+		}
+		worlds = append(worlds, worldMap)
 	}
 
 	gw.metaMu.Lock()
@@ -2113,6 +2209,28 @@ func (gw *Gateway) handleWorldStatus(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
+func parseBoolQueryParam(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func parseWakeHoldTTL(raw string) (time.Duration, error) {
+	if strings.TrimSpace(raw) == "" {
+		return defaultWakeHoldTTL, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 || d > maxWakeHoldTTL {
+		return 0, fmt.Errorf("invalid ttl %q (must be positive duration <= %s)", raw, maxWakeHoldTTL)
+	}
+	return d, nil
+}
+
 func (gw *Gateway) handleManualSuspend(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -2124,12 +2242,123 @@ func (gw *Gateway) handleManualSuspend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown actor "+actorRef, http.StatusNotFound)
 		return
 	}
+
+	var holdEnabled bool
+	if rawHold := r.URL.Query().Get("hold"); rawHold != "" {
+		v, valid := parseBoolQueryParam(rawHold)
+		if !valid {
+			http.Error(w, "invalid hold parameter (want true/false)", http.StatusBadRequest)
+			return
+		}
+		holdEnabled = v
+	}
+
+	var holdUntil time.Time
+	holdReason := strings.TrimSpace(r.URL.Query().Get("reason"))
+	if holdEnabled {
+		ttl, err := parseWakeHoldTTL(r.URL.Query().Get("ttl"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if holdReason == "" {
+			holdReason = "manual-suspend-hold"
+		}
+		// Arm the wake hold BEFORE suspendNow so inbound client keepalives cannot
+		// auto-wake the actor in the window right after SuspendActor returns.
+		holdUntil = time.Now().Add(ttl)
+		wt.setWakeHold(holdUntil, holdReason)
+		slog.Info("Wake hold enabled for planned suspend",
+			"actor", actorRef,
+			"ttl", ttl,
+			"until", holdUntil.UTC().Format(time.RFC3339),
+			"reason", holdReason,
+		)
+	}
+
 	if err := wt.suspendNow(r.Context(), "manual-api"); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+
+	resp := map[string]any{
+		"suspended": actorRef,
+		"wake_held": holdEnabled,
+	}
+	if holdEnabled {
+		resp["wake_held_until"] = holdUntil.UTC().Format(time.RFC3339)
+		resp["wake_hold_reason"] = holdReason
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"suspended": actorRef})
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (gw *Gateway) handleWakeHold(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	actorRef := strings.TrimSpace(r.URL.Query().Get("actor"))
+	if actorRef == "" {
+		http.Error(w, "missing 'actor' query parameter (use <atespace>/<actor> or 'all')", http.StatusBadRequest)
+		return
+	}
+	enabled, valid := parseBoolQueryParam(r.URL.Query().Get("enabled"))
+	if !valid {
+		http.Error(w, "missing or invalid 'enabled' query parameter (want true/false)", http.StatusBadRequest)
+		return
+	}
+
+	var targets []*WorldTunnel
+	if actorRef == "all" {
+		for _, route := range gw.cfg.Routes {
+			targets = append(targets, gw.worlds[route.ActorRef()])
+		}
+	} else {
+		wt, ok := gw.worlds[actorRef]
+		if !ok {
+			http.Error(w, "unknown actor "+actorRef, http.StatusNotFound)
+			return
+		}
+		targets = []*WorldTunnel{wt}
+	}
+
+	var until time.Time
+	reason := strings.TrimSpace(r.URL.Query().Get("reason"))
+	if enabled {
+		ttl, err := parseWakeHoldTTL(r.URL.Query().Get("ttl"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if reason == "" {
+			reason = "manual-hold"
+		}
+		until = time.Now().Add(ttl)
+	}
+
+	updated := make([]string, 0, len(targets))
+	for _, wt := range targets {
+		wt.setWakeHold(until, reason)
+		updated = append(updated, wt.spec.ActorRef())
+	}
+	if enabled {
+		slog.Info("Wake hold enabled", "actor", actorRef, "until", until.UTC().Format(time.RFC3339), "reason", reason)
+	} else {
+		slog.Info("Wake hold released", "actor", actorRef)
+	}
+
+	resp := map[string]any{
+		"actor":     actorRef,
+		"actors":    updated,
+		"wake_held": enabled,
+	}
+	if enabled {
+		resp["wake_held_until"] = until.UTC().Format(time.RFC3339)
+		resp["wake_hold_reason"] = reason
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (gw *Gateway) handleManualScale(w http.ResponseWriter, r *http.Request) {
@@ -2166,7 +2395,11 @@ func (gw *Gateway) handleManualScale(w http.ResponseWriter, r *http.Request) {
 		gw.scaleDownCount.Add(1)
 	}
 	gw.workerPoolStatus = updated
-	gw.lastScaleTime = time.Now()
+	now := time.Now()
+	gw.lastScaleTime = now
+	if rep > 0 {
+		gw.lastScaleUpTime = now
+	}
 	gw.lastScaleReason = "manual-http-scale"
 
 	w.Header().Set("Content-Type", "application/json")

@@ -44,7 +44,7 @@ warn() { echo "${C_Y}  ! $*${C_0}" >&2; }
 die()  { echo "${C_R}  ✗ $*${C_0}" >&2; exit 1; }
 
 _OVERRIDE_VARS=(
-  PROJECT_ID REGION CLUSTER_LOCATION CLUSTER_NAME WORKER_ZONES
+  PROJECT_ID REGION CLUSTER_LOCATION CLUSTER_NAME WORKER_ZONES PRIMARY_ARCH WORKER_ARCH
   GKE_CHANNEL GKE_CLUSTER_VERSION CLUSTER_INIT_MACHINE_TYPE
   CONTROL_POOL_NAME CONTROL_POOL_MACHINE_TYPE CLUSTER_NODE_TAGS FIREWALL_RULE_NAME
   BUCKET_NAME SNAPSHOT_LOCATION SNAPSHOT_TRANSFER_GSA_NAME
@@ -89,6 +89,8 @@ load_env() {
   : "${CLUSTER_LOCATION:=${REGION}-a}"
   : "${CLUSTER_NAME:=factorio-ate}"
   : "${WORKER_ZONES:=${REGION}-a,${REGION}-b,${REGION}-c,${REGION}-f}"
+  : "${PRIMARY_ARCH:=amd64}"
+  : "${WORKER_ARCH:=auto}"
   : "${GKE_CHANNEL:=regular}"
   : "${GKE_CLUSTER_VERSION:=1.37}"
   : "${CLUSTER_INIT_MACHINE_TYPE:=e2-standard-4}"
@@ -102,7 +104,7 @@ load_env() {
   : "${SNAPSHOT_TRANSFER_GSA_NAME:=ate-snapshot-transfer}"
   AR_REPO="${AR_REPO-factorio-ate}"
   : "${KO_DOCKER_REPO:=${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO:-factorio-ate}}"
-  : "${KO_DEFAULTPLATFORMS:=linux/amd64}"
+  : "${KO_DEFAULTPLATFORMS:=linux/amd64,linux/arm64}"
 
   : "${SUBSTRATE_REF:=v1.0.0}"
   SUBSTRATE_IMAGE_REPO="${SUBSTRATE_IMAGE_REPO-}"
@@ -128,7 +130,7 @@ load_env() {
   : "${BASE_UDP_PORT:=34197}"
   : "${FACTORIO_TAG:=stable}"
 
-  export PROJECT_ID REGION CLUSTER_LOCATION CLUSTER_NAME WORKER_ZONES
+  export PROJECT_ID REGION CLUSTER_LOCATION CLUSTER_NAME WORKER_ZONES PRIMARY_ARCH WORKER_ARCH
   export GKE_CHANNEL GKE_CLUSTER_VERSION CLUSTER_INIT_MACHINE_TYPE
   export CONTROL_POOL_NAME CONTROL_POOL_MACHINE_TYPE CLUSTER_NODE_TAGS FIREWALL_RULE_NAME
   export BUCKET_NAME SNAPSHOT_LOCATION SNAPSHOT_TRANSFER_GSA_NAME
@@ -226,7 +228,7 @@ run_ko() {
 # Uses pre-built images when SUBSTRATE_IMAGE_REPO + SUBSTRATE_IMAGE_TAG are set;
 # otherwise builds from SUBSTRATE_SRC with ko into KO_DOCKER_REPO.
 resolve_worker_image() {
-  local cache_key="${PROJECT_ID}|${KO_DOCKER_REPO}|${SUBSTRATE_IMAGE_REPO:-}|${SUBSTRATE_IMAGE_TAG:-}"
+  local cache_key="${PROJECT_ID}|${KO_DOCKER_REPO}|${SUBSTRATE_IMAGE_REPO:-}|${SUBSTRATE_IMAGE_TAG:-}|${KO_DEFAULTPLATFORMS}"
   local cache_file="${STATE_DIR}/worker-image.${PROJECT_ID}"
   if [[ -f "${cache_file}" ]]; then
     local cached_key cached_img
@@ -252,8 +254,8 @@ resolve_worker_image() {
   else
     ensure_substrate_checkout
     ensure_ko
-    step "Building ateworker-gvisor worker image from ${SUBSTRATE_SRC} via ko..."
-    worker="$(cd "${SUBSTRATE_SRC}" && "${KO_BIN}" build ./cmd/ateworker-gvisor)"
+    step "Building ateworker-gvisor worker image from ${SUBSTRATE_SRC} via ko (${KO_DEFAULTPLATFORMS})..."
+    worker="$(cd "${SUBSTRATE_SRC}" && "${KO_BIN}" build --platform="${KO_DEFAULTPLATFORMS}" ./cmd/ateworker-gvisor)"
   fi
 
   [[ "${worker}" == *@sha256:* ]] || die "worker image is not digest-pinned: ${worker}"
@@ -272,8 +274,8 @@ resolve_factorio_image() {
   local digest=""
   digest="$(curl -fsSL "https://hub.docker.com/v2/repositories/factoriotools/factorio/tags/${tag}" 2>/dev/null | jq -r '.digest // empty' || true)"
   if [[ -z "${digest}" ]]; then
-    digest="sha256:0ef394757b906f8e2e42d7e1f05332ad7cf7575c40d9b2412fa4c477189bdea7"
-    warn "Could not fetch Docker Hub digest for factoriotools/factorio:${tag}; using pinned fallback ${digest}"
+    digest="sha256:edf9f40a4b5fbd549a577448ad4fc9f44a0b0c01087bfd090a327ab9e8b08384"
+    warn "Could not fetch Docker Hub digest for factoriotools/factorio:${tag}; using pinned multi-arch fallback ${digest}"
   fi
   FACTORIO_IMAGE="index.docker.io/factoriotools/factorio@${digest}"
   export FACTORIO_IMAGE
@@ -326,6 +328,23 @@ print(" ".join(a["name"] for a in doc.get("actors", [])))
   export ATESPACE ACTOR_TEMPLATE BASE_UDP_PORT ROUTES_ARG WORLDS_LIST
 }
 
+ensure_atelet_arm64_toleration() {
+  kubectl get ds -n ate-system atelet >/dev/null 2>&1 || return 0
+  if ! kubectl get ds -n ate-system atelet -o json 2>/dev/null \
+      | jq -e '(.spec.template.spec.tolerations // []) | any(.key == "kubernetes.io/arch" and (.operator == "Exists" or .value == "arm64"))' >/dev/null 2>&1; then
+    step "Adding kubernetes.io/arch=arm64:NoSchedule toleration to ate-system/atelet DaemonSet"
+    local has_tolerations
+    has_tolerations="$(kubectl get ds -n ate-system atelet -o json | jq -r '(.spec.template.spec.tolerations | type) == "array"')"
+    if [[ "${has_tolerations}" == "true" ]]; then
+      kubectl patch ds -n ate-system atelet --type=json \
+        -p='[{"op":"add","path":"/spec/template/spec/tolerations/-","value":{"key":"kubernetes.io/arch","operator":"Equal","value":"arm64","effect":"NoSchedule"}}]' >/dev/null
+    else
+      kubectl patch ds -n ate-system atelet --type=json \
+        -p='[{"op":"add","path":"/spec/template/spec/tolerations","value":[{"key":"kubernetes.io/arch","operator":"Equal","value":"arm64","effect":"NoSchedule"}]}]' >/dev/null
+    fi
+  fi
+}
+
 render_computeclass_yaml() {
   python3 -c '
 import os, sys, yaml
@@ -333,13 +352,55 @@ doc = yaml.safe_load(open(sys.argv[1]))
 zones = [z.strip() for z in os.environ.get("WORKER_ZONES", "").split(",") if z.strip()]
 if zones:
     doc.setdefault("spec", {}).setdefault("priorityDefaults", {}).setdefault("location", {})["zones"] = zones
+primary = os.environ.get("PRIMARY_ARCH", "amd64").strip().lower()
+if primary not in ("amd64", "arm64"):
+    raise SystemExit(f"invalid PRIMARY_ARCH={primary!r} (want amd64 or arm64)")
+if primary == "arm64":
+    def is_arm(p):
+        mt = (p.get("machineType") or p.get("machineFamily") or "").lower()
+        return mt.startswith(("c4a", "n4a", "t2a"))
+    prios = doc.get("spec", {}).get("priorities", [])
+    spot = [p for p in prios if p.get("spot", False)]
+    od = [p for p in prios if not p.get("spot", False)]
+    doc["spec"]["priorities"] = (
+        [p for p in spot if is_arm(p)]
+        + [p for p in spot if not is_arm(p)]
+        + [p for p in od if is_arm(p)]
+        + [p for p in od if not is_arm(p)]
+    )
 yaml.safe_dump(doc, sys.stdout, sort_keys=False)
 ' "${REPO_ROOT}/manifests/computeclass.yaml"
 }
 
 render_workerpool_yaml() {
   [[ -n "${WORKER_IMAGE:-}" ]] || die "WORKER_IMAGE must be set before rendering workerpool.yaml"
-  envsubst '${MAX_ACTIVE_WORLDS} ${WORKER_IMAGE}' < "${REPO_ROOT}/manifests/workerpool.yaml"
+  envsubst '${MAX_ACTIVE_WORLDS} ${WORKER_IMAGE}' < "${REPO_ROOT}/manifests/workerpool.yaml" \
+    | python3 -c '
+import os, sys, yaml
+doc = yaml.safe_load(sys.stdin)
+arch_mode = os.environ.get("WORKER_ARCH", "auto").strip().lower()
+arch_map = {
+    "auto": ["amd64", "arm64"],
+    "amd64": ["amd64"],
+    "x86": ["amd64"],
+    "arm64": ["arm64"],
+    "axion": ["arm64"],
+}
+if arch_mode not in arch_map:
+    raise SystemExit(f"invalid WORKER_ARCH={arch_mode!r} (want auto, amd64, or arm64)")
+vals = arch_map[arch_mode]
+terms = (
+    doc.setdefault("spec", {})
+    .setdefault("template", {})
+    .setdefault("nodeAffinity", {})
+    .setdefault("requiredDuringSchedulingIgnoredDuringExecution", {})
+    .setdefault("nodeSelectorTerms", [{"matchExpressions": []}])
+)
+exprs = [e for e in terms[0].get("matchExpressions", []) if e.get("key") != "kubernetes.io/arch"]
+exprs.insert(0, {"key": "kubernetes.io/arch", "operator": "In", "values": vals})
+terms[0]["matchExpressions"] = exprs
+yaml.safe_dump(doc, sys.stdout, sort_keys=False)
+'
 }
 
 render_gateway_yaml() {

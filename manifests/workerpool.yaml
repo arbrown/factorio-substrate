@@ -34,6 +34,15 @@ spec:
   template:
     nodeSelector:
       cloud.google.com/compute-class: factorio-substrate-worker
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: kubernetes.io/arch
+            operator: In
+            values:
+            - amd64
+            - arm64
     tolerations:
     - key: "ate.dev/sandboxClass"
       operator: "Equal"
@@ -42,6 +51,10 @@ spec:
     - key: "cloud.google.com/compute-class"
       operator: "Equal"
       value: "factorio-substrate-worker"
+      effect: "NoSchedule"
+    - key: "kubernetes.io/arch"
+      operator: "Equal"
+      value: "arm64"
       effect: "NoSchedule"
     resources:
       limits:
